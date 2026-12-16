@@ -114,6 +114,11 @@ fi
 
 ssh_dropin=/etc/ssh/sshd_config.d/00-spaceguard-vps-port.conf
 ssh_state=$state/ssh-ports
+merge_reserved_ports() {
+    awk -F, '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+(-[0-9]+)?$/ && !seen[$i]++) {
+        printf "%s%s", sep, $i; sep=","
+    }}'
+}
 firewall_timer=spaceguard-vps-ufw-revert
 ssh_local_port() {
     local client_ip client_port server_ip server_port
@@ -241,7 +246,7 @@ rps_runner=/usr/local/libexec/spaceguard-vps
 modules_config=/etc/modules-load.d/spaceguard-vps.conf
 
 rps_plan() {
-    local cpu_list first last cpu word=0 count=0 range piece
+    local cpu_list first last cpu word=0 count=0 range piece limit
     local -a ranges words=()
     rps_queues=()
     if [[ -z "$interface" ]]; then
@@ -254,6 +259,8 @@ rps_plan() {
     shopt -s nullglob
     local -a queues=(/sys/class/net/"$interface"/queues/rx-*)
     cpu_list=$(</sys/devices/system/cpu/online)
+    limit=$(nproc)
+    ((limit <= 32)) || limit=32
     IFS=, read -ra ranges <<< "$cpu_list"
     for range in "${ranges[@]}"; do
         first=${range%-*}
@@ -262,37 +269,41 @@ rps_plan() {
             word=$((cpu / 32))
             words[word]=$((${words[word]:-0} | 1 << (cpu % 32)))
             count=$((count + 1))
+            if ((count >= limit)); then break 2; fi
         done
     done
-    if ((count < 2 || ${#queues[@]} == 0 || ${#queues[@]} >= count)) ||
+    if ((${#queues[@]} == 0)) ||
        [[ ! -r /proc/sys/net/core/rps_sock_flow_entries ||
           ! -r "${queues[0]}/rps_flow_cnt" || ! -r "${queues[0]}/rps_cpus" ]]; then
-        printf 'RPS/RFS: %s пропущен (онлайн-CPU: %s, RX-очередей: %s).\n' "$interface" "$count" "${#queues[@]}"
+        printf 'RPS/RFS: интерфейс %s не предоставляет настройки RX.\n' "$interface"
         return
     fi
     rps_queues=("${queues[@]}")
+    if ((count < 2 || ${#queues[@]} >= count)); then
+        rps_mask=0
+        rfs_global=0
+        rfs_queue=0
+        printf 'RPS/RFS: отключение на %s (CPU: %s, RX-очередей: %s).\n' "$interface" "$count" "${#queues[@]}"
+        return
+    fi
     printf -v rps_mask '%x' "${words[word]}"
     while ((word > 0)); do
         word=$((word - 1))
         printf -v piece '%08x' "${words[word]:-0}"
         rps_mask+=,$piece
     done
-    rfs_global=$(</proc/sys/net/core/rps_sock_flow_entries)
-    ((rfs_global >= 32768)) || rfs_global=32768
+    rfs_global=32768
     rfs_queue=$((32768 / ${#rps_queues[@]}))
     printf 'RPS/RFS: %s, маска %s, RFS %s на очередь.\n' "$interface" "$rps_mask" "$rfs_queue"
 }
 
 rps_apply() {
-    local queue existing
+    local queue
     ((${#rps_queues[@]})) || return 0
     sysctl -qw "net.core.rps_sock_flow_entries=$rfs_global"
     for queue in "${rps_queues[@]}"; do
         printf '%s\n' "$rps_mask" > "$queue/rps_cpus"
-        existing=$(<"$queue/rps_flow_cnt")
-        if ((existing < rfs_queue)); then
-            printf '%s\n' "$rfs_queue" > "$queue/rps_flow_cnt"
-        fi
+        printf '%s\n' "$rfs_queue" > "$queue/rps_flow_cnt"
     done
 }
 
@@ -389,10 +400,10 @@ settings=(
     'net.core.wmem_max>=16777216'
     'net.ipv4.tcp_rmem=4096 131072 16777216'
     'net.ipv4.tcp_wmem=4096 16384 16777216'
-    'net.core.somaxconn>=65535'
+    'net.core.somaxconn=8192'
     'net.ipv4.tcp_max_syn_backlog>=8192'
     'net.ipv4.tcp_max_tw_buckets>=262144'
-    'fs.file-max>=2097152'
+    'fs.file-max=1048576'
     'net.ipv4.tcp_fin_timeout=15'
     'net.ipv4.tcp_keepalive_time=600'
     'net.ipv4.tcp_keepalive_intvl=30'
@@ -402,16 +413,34 @@ settings=(
     'net.ipv4.tcp_mtu_probing=1'
     'net.ipv4.tcp_fastopen=3'
     'net.ipv4.tcp_syncookies=1'
+    'net.ipv4.icmp_echo_ignore_all=1'
+    'vm.swappiness=10'
+    'net.ipv4.ip_local_port_range=10000 65535'
 )
+if [[ -d /proc/sys/net/ipv6/conf ]]; then
+    if [[ "$mode" == apply ]] &&
+       ss -H -6tnp state established | awk '/sshd/ && !/::ffff:/ {found=1} END {exit !found}'; then
+        die "активен SSH по IPv6; примените профиль через IPv4 или консоль"
+    fi
+    settings+=('net.ipv6.conf.default.disable_ipv6=1' 'net.ipv6.conf.all.disable_ipv6=1')
+fi
+
+existing_reserved=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+ssh_ports=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2}') || ssh_ports=
+if [[ -z "$ssh_ports" ]]; then ssh_ports=22; fi
+read -r _ _ _ ssh_current <<< "${SSH_CONNECTION:-}"
+reserved=$(
+    printf '%s\n' "$existing_reserved" "$ssh_ports" "$ssh_current" \
+        80 443 4443 9100 10085 10443 10444 10445 "${panel_ports[@]}" |
+        merge_reserved_ports
+)
+settings+=("net.ipv4.ip_local_reserved_ports=$reserved")
 if [[ "$mode" == apply ]] && ! sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
     modprobe nf_conntrack || die "не удалось загрузить nf_conntrack"
 fi
 conntrack_settings=(
-    'net.netfilter.nf_conntrack_max>=262144'
-    'net.netfilter.nf_conntrack_buckets>=65536'
+    'net.netfilter.nf_conntrack_max=262144'
     'net.netfilter.nf_conntrack_tcp_timeout_established=86400'
-    'net.netfilter.nf_conntrack_udp_timeout=30'
-    'net.netfilter.nf_conntrack_udp_timeout_stream=120'
 )
 if [[ "$mode" == apply ]] || sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
     settings+=("${conntrack_settings[@]}")
@@ -428,11 +457,13 @@ for setting in "${settings[@]}"; do
     current=$(sysctl -n "${key%>}") || die "параметр недоступен: ${key%>}"
     if [[ "$key" == *'>' ]] && ((current > value)); then
         value=$current
-    elif [[ "$key" == net.ipv4.tcp_[rw]mem ]]; then
-        read -r low default high <<< "$current"
-        current="$low $default $high"
-        read -r target_low target_default target_high <<< "$value"
-        if ((high > target_high)); then value="$target_low $target_default $high"; fi
+    elif [[ "$key" == net.ipv4.tcp_[rw]mem || "$key" == net.ipv4.ip_local_port_range ]]; then
+        read -ra fields <<< "$current"
+        current="${fields[*]}"
+        if [[ "$key" == net.ipv4.tcp_[rw]mem ]]; then
+            read -r target_low target_default target_high <<< "$value"
+            if ((fields[2] > target_high)); then value="$target_low $target_default ${fields[2]}"; fi
+        fi
     fi
     key=${key%>}
     keys+=("$key")
@@ -500,13 +531,6 @@ abort_apply() {
 trap abort_apply EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# Preserve optional keys already managed by this script.
-if [[ -f "$config" ]]; then
-    awk -v managed="${keys[*]}" '
-        BEGIN { count = split(managed, list); for (i = 1; i <= count; i++) replace[list[i]] = 1 }
-        $2 == "=" && $3 ~ /^[0-9]+$/ && !($1 in replace) { print }
-    ' "$config" >> "$temp"
-fi
 for i in "${!keys[@]}"; do
     printf '%s = %s\n' "${keys[i]}" "${values[i]}"
 done >> "$temp"
