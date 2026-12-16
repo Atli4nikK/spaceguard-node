@@ -11,7 +11,13 @@ limits=0
 interface=
 new_port=
 enable_ufw=0
+profile=
+panel_source=
+monitor_source=
 ports=()
+vpn_ports=(80/tcp 443/tcp 443/udp 4443/tcp)
+panel_ports=(62050 62051)
+monitor_port=9100
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
@@ -20,6 +26,7 @@ spaceguard-vps.sh rollback
 spaceguard-vps.sh packages
 spaceguard-vps.sh check
 spaceguard-vps.sh secure --ssh-port PORT [--allow PORT/tcp|PORT/udp] [--enable-ufw]
+spaceguard-vps.sh secure --profile spaceguard-vpn --ssh-port PORT --panel-source IP [--monitor-source IP] [--enable-ufw]
 spaceguard-vps.sh confirm-firewall
 spaceguard-vps.sh finish-ssh
 
@@ -57,6 +64,14 @@ while (($#)); do
                 (( BASH_REMATCH[1] <= 65535 )) || die "ожидается PORT/tcp или PORT/udp"
             ports+=("$2")
             shift ;;
+        --profile|--panel-source|--monitor-source)
+            [[ "$mode" == secure && -n ${2:-} ]] || die "укажите значение для $1 в secure"
+            case "$1" in
+                --profile) [[ "$2" == spaceguard-vpn ]] || die "неизвестный профиль: $2"; profile=$2 ;;
+                --panel-source) panel_source=$2 ;;
+                --monitor-source) monitor_source=$2 ;;
+            esac
+            shift ;;
         --enable-ufw) [[ "$mode" == secure ]] || die "параметр доступен в secure"; enable_ufw=1 ;;
         --rps)
             [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"
@@ -67,6 +82,30 @@ while (($#)); do
     esac
     shift
 done
+
+validate_source() {
+    [[ "$1" =~ ^([[:xdigit:]:]+|[0-9.]+)(/[1-9][0-9]{0,2})?$ ]] &&
+        [[ "$1" == *.* || "$1" == *:* ]] || die "ожидается IP-адрес или конкретная подсеть"
+}
+
+if [[ "$profile" == spaceguard-vpn ]]; then
+    [[ -n "$panel_source" ]] || die "для spaceguard-vpn нужен --panel-source"
+    monitor_source=${monitor_source:-$panel_source}
+    validate_source "$panel_source"
+    validate_source "$monitor_source"
+    for rule in "${ports[@]}"; do
+        case "$rule" in
+            62050/tcp|62051/tcp|9100/tcp) die "порт $rule требует правила с адресом источника" ;;
+        esac
+    done
+    case "$new_port" in
+        80|443|4443|9100|10085|10443|10444|10445|62050|62051)
+            die "SSH-порт $new_port зарезервирован профилем SpaceGuard" ;;
+    esac
+    ports=("${vpn_ports[@]}" "${ports[@]}")
+elif [[ -n "$panel_source" || -n "$monitor_source" ]]; then
+    die "адреса панели и мониторинга задаются с --profile spaceguard-vpn"
+fi
 
 [[ $(uname -s) == Linux ]] || die "требуется Linux"
 if [[ "$mode" != plan && "$mode" != check ]]; then
@@ -164,7 +203,16 @@ if [[ "$mode" == secure || "$mode" == finish-ssh ]]; then
         for rule in "${ports[@]}"; do
             ufw allow "$rule"
         done
-        if ((enable_ufw)) && ! LC_ALL=C ufw status | grep -Fxq 'Status: active'; then
+        if [[ "$profile" == spaceguard-vpn ]]; then
+            for port in "${panel_ports[@]}"; do
+                ufw allow from "$panel_source" to any port "$port" proto tcp
+            done
+            ufw allow from "$monitor_source" to any port "$monitor_port" proto tcp
+        fi
+        if ((enable_ufw)); then
+            ufw_status=$(LC_ALL=C ufw status) || die "не удалось прочитать состояние UFW"
+        fi
+        if ((enable_ufw)) && grep -Fxq 'Status: inactive' <<< "$ufw_status"; then
             systemd-run --quiet --unit="$firewall_timer" --on-active=5min "$(command -v ufw)" --force disable
             ufw --force enable
             printf 'UFW включён на 5 минут. Зайдите на новый порт и выполните confirm-firewall.\n'
