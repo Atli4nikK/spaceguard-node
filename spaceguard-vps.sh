@@ -6,7 +6,6 @@ config=/etc/sysctl.d/90-spaceguard-vps.conf
 state=/var/backups/spaceguard-vps
 mode=${1:---help}
 if (($#)); then shift; fi
-limits=0
 interface=
 new_port=
 enable_ufw=0
@@ -20,7 +19,7 @@ monitor_port=9100
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-spaceguard-vps.sh plan|apply [--limits] [--rps INTERFACE]
+spaceguard-vps.sh plan|apply [--rps INTERFACE]
 spaceguard-vps.sh rollback
 spaceguard-vps.sh packages
 spaceguard-vps.sh check
@@ -37,7 +36,6 @@ packages      Установить UFW, Fail2ban и системные утил�
 secure        Открыть новый SSH-порт рядом со старым и подготовить правила UFW.
 confirm-firewall  Подтвердить включение UFW из новой SSH-сессии.
 finish-ssh    Закрыть старый SSH-listener после входа на новый порт.
---limits      Поднять лимиты очередей соединений и файловых дескрипторов ядра.
 --rps IFACE   Выбрать интерфейс для RPS/RFS вместо интерфейса маршрута по умолчанию.
 EOF
 }
@@ -51,7 +49,7 @@ while (($#)); do
     [[ "$mode" == plan || "$mode" == apply || "$mode" == secure || "$mode" == rps-boot ]] || die "$mode не принимает параметры"
     case "$1" in
         --udp-buffers) [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"; : ;;
-        --limits) [[ "$mode" == plan || "$mode" == apply ]] || die "параметр доступен в plan/apply"; limits=1 ;;
+        --limits) [[ "$mode" == plan || "$mode" == apply ]] || die "параметр доступен в plan/apply"; : ;;
         --ssh-port)
             [[ "$mode" == secure && ${2:-} =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 <= 65535 )) ||
                 die "укажите номер нового SSH-порта"
@@ -240,6 +238,7 @@ fi
 rps_unit=spaceguard-vps-rps.service
 rps_unit_path=/etc/systemd/system/$rps_unit
 rps_runner=/usr/local/libexec/spaceguard-vps
+modules_config=/etc/modules-load.d/spaceguard-vps.conf
 
 rps_plan() {
     local cpu_list first last cpu word=0 count=0 range piece
@@ -310,6 +309,13 @@ restore() {
     else
         rm -f -- "$config" || failed=1
     fi
+    if [[ -f "$dir/modules-managed" ]]; then
+        if [[ -f "$dir/modules" ]]; then
+            cp -p -- "$dir/modules" "$modules_config" || failed=1
+        else
+            rm -f -- "$modules_config" || failed=1
+        fi
+    fi
     while IFS=$'\t' read -r key value; do
         sysctl -qw "$key=$value" || failed=1
     done < "$dir/sysctl"
@@ -358,7 +364,11 @@ fi
 if [[ "$mode" == check ]]; then
     sysctl net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.netdev_max_backlog \
         net.core.rmem_max net.core.wmem_max net.core.somaxconn net.ipv4.tcp_max_syn_backlog fs.file-max
-    if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then sysctl net.netfilter.nf_conntrack_max; fi
+    sysctl net.ipv4.tcp_fin_timeout net.ipv4.tcp_keepalive_time net.ipv4.tcp_keepalive_intvl net.ipv4.tcp_keepalive_probes
+    if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then
+        sysctl net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_tcp_timeout_established \
+            net.netfilter.nf_conntrack_udp_timeout net.netfilter.nf_conntrack_udp_timeout_stream
+    fi
     if ((EUID == 0)) && command -v sshd >/dev/null; then
         sshd -T | awk '$1 == "port" || $1 == "listenaddress"'
     fi
@@ -370,25 +380,65 @@ if [[ "$mode" == check ]]; then
     exit 0
 fi
 
-keys=(net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.netdev_max_backlog
-      net.core.rmem_max net.core.wmem_max)
-values=(fq bbr 16384 16777216 16777216)
-if ((limits)); then
-    keys+=(net.core.somaxconn net.ipv4.tcp_max_syn_backlog fs.file-max)
-    values+=(65535 8192 2097152)
-    if [[ -r /proc/sys/net/netfilter/nf_conntrack_max ]]; then
-        keys+=(net.netfilter.nf_conntrack_max)
-        values+=(131072)
-    fi
+# Use explicit floors for capacity and exact values for timers and switches.
+settings=(
+    'net.core.default_qdisc=fq'
+    'net.ipv4.tcp_congestion_control=bbr'
+    'net.core.netdev_max_backlog>=16384'
+    'net.core.rmem_max>=16777216'
+    'net.core.wmem_max>=16777216'
+    'net.ipv4.tcp_rmem=4096 131072 16777216'
+    'net.ipv4.tcp_wmem=4096 16384 16777216'
+    'net.core.somaxconn>=65535'
+    'net.ipv4.tcp_max_syn_backlog>=8192'
+    'net.ipv4.tcp_max_tw_buckets>=262144'
+    'fs.file-max>=2097152'
+    'net.ipv4.tcp_fin_timeout=15'
+    'net.ipv4.tcp_keepalive_time=600'
+    'net.ipv4.tcp_keepalive_intvl=30'
+    'net.ipv4.tcp_keepalive_probes=5'
+    'net.ipv4.tcp_tw_reuse=1'
+    'net.ipv4.tcp_slow_start_after_idle=0'
+    'net.ipv4.tcp_mtu_probing=1'
+    'net.ipv4.tcp_fastopen=3'
+    'net.ipv4.tcp_syncookies=1'
+)
+if [[ "$mode" == apply ]] && ! sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
+    modprobe nf_conntrack || die "не удалось загрузить nf_conntrack"
+fi
+conntrack_settings=(
+    'net.netfilter.nf_conntrack_max>=262144'
+    'net.netfilter.nf_conntrack_buckets>=65536'
+    'net.netfilter.nf_conntrack_tcp_timeout_established=86400'
+    'net.netfilter.nf_conntrack_udp_timeout=30'
+    'net.netfilter.nf_conntrack_udp_timeout_stream=120'
+)
+if [[ "$mode" == apply ]] || sysctl -n net.netfilter.nf_conntrack_max >/dev/null 2>&1; then
+    settings+=("${conntrack_settings[@]}")
+else
+    printf 'После загрузки nf_conntrack: %s\n' "${conntrack_settings[@]}"
 fi
 
+keys=()
+values=()
 old=()
-for i in "${!keys[@]}"; do
-    old[i]=$(sysctl -n "${keys[i]}") || die "параметр недоступен: ${keys[i]}"
-    if [[ ${values[i]} =~ ^[0-9]+$ ]] && ((old[i] > values[i])); then
-        values[i]=${old[i]}
+for setting in "${settings[@]}"; do
+    key=${setting%%=*}
+    value=${setting#*=}
+    current=$(sysctl -n "${key%>}") || die "параметр недоступен: ${key%>}"
+    if [[ "$key" == *'>' ]] && ((current > value)); then
+        value=$current
+    elif [[ "$key" == net.ipv4.tcp_[rw]mem ]]; then
+        read -r low default high <<< "$current"
+        current="$low $default $high"
+        read -r target_low target_default target_high <<< "$value"
+        if ((high > target_high)); then value="$target_low $target_default $high"; fi
     fi
-    printf '%s: %s -> %s\n' "${keys[i]}" "${old[i]}" "${values[i]}"
+    key=${key%>}
+    keys+=("$key")
+    old+=("$current")
+    values+=("$value")
+    printf '%s: %s -> %s\n' "$key" "$current" "$value"
 done
 
 rps_override=$interface
@@ -403,6 +453,8 @@ modprobe tcp_bbr 2>/dev/null || true
 
 backup=$(mktemp -d "$state/run.XXXXXXXX")
 [[ ! -e "$config" ]] || cp -p -- "$config" "$backup/config"
+: > "$backup/modules-managed"
+if [[ -f "$modules_config" ]]; then cp -p -- "$modules_config" "$backup/modules"; fi
 for i in "${!keys[@]}"; do
     printf '%s\t%s\n' "${keys[i]}" "${old[i]}"
 done > "$backup/sysctl"
@@ -462,7 +514,8 @@ unchanged=1
 if ! cmp -s -- "$temp" "$config" ||
    ! cmp -s -- "$backup/new-unit" "$rps_unit_path" ||
    ! cmp -s -- "$0" "$rps_runner" ||
-   [[ ! -f "$backup/rps-enabled" ]]; then
+   [[ ! -f "$backup/rps-enabled" || ! -f "$modules_config" ]] ||
+   [[ $(<"$modules_config") != nf_conntrack ]]; then
     unchanged=0
 fi
 for i in "${!keys[@]}"; do
@@ -488,6 +541,8 @@ fi
 install -m 644 -- "$backup/new-unit" "$rps_unit_path"
 systemctl daemon-reload
 systemctl enable "$rps_unit"
+printf '%s\n' nf_conntrack > "$backup/new-modules"
+install -m 644 -- "$backup/new-modules" "$modules_config"
 chmod 644 "$temp"
 mv -f -- "$temp" "$config"
 ln -s -- "$backup" "$backup/latest"
