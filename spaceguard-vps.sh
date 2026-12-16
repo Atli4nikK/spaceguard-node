@@ -27,6 +27,9 @@ spaceguard-vps.sh secure --ssh-port PORT [--allow PORT/tcp|PORT/udp] [--enable-u
 spaceguard-vps.sh secure --profile spaceguard-vpn --ssh-port PORT --panel-source IP [--monitor-source IP] [--enable-ufw]
 spaceguard-vps.sh confirm-firewall
 spaceguard-vps.sh finish-ssh
+spaceguard-vps.sh admin-add USER PUBLIC_KEY_FILE
+spaceguard-vps.sh admin-lock
+spaceguard-vps.sh admin-unlock
 
 plan          Показать план и CPU-флаги без изменений.
 apply         Применить настройки ядра и сохранить резервную копию.
@@ -36,15 +39,25 @@ packages      Установить UFW, Fail2ban и системные утил�
 secure        Открыть новый SSH-порт рядом со старым и подготовить правила UFW.
 confirm-firewall  Подтвердить включение UFW из новой SSH-сессии.
 finish-ssh    Закрыть старый SSH-listener после входа на новый порт.
+admin-add     Создать администратора с ключом и доступом к sudo.
+admin-lock    Отключить root и парольный SSH после входа этим администратором.
+admin-unlock  Снять ограничения, установленные командой admin-lock.
 --rps IFACE   Выбрать интерфейс для RPS/RFS вместо интерфейса маршрута по умолчанию.
 EOF
 }
 
 case "$mode" in
     -h|--help) usage; exit 0 ;;
-    plan|apply|rollback|packages|check|secure|finish-ssh|confirm-firewall|rps-boot) ;;
+    plan|apply|rollback|packages|check|secure|finish-ssh|confirm-firewall|rps-boot|admin-add|admin-lock|admin-unlock) ;;
     *) die "ожидается plan, apply или rollback" ;;
 esac
+if [[ "$mode" == admin-add ]]; then
+    (($# == 2)) && [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,30}$ && "$1" != root ]] ||
+        die "ожидаются имя нового администратора и файл публичного ключа"
+    admin_user=$1
+    admin_key_file=$2
+    shift 2
+fi
 while (($#)); do
     [[ "$mode" == plan || "$mode" == apply || "$mode" == secure || "$mode" == rps-boot ]] || die "$mode не принимает параметры"
     case "$1" in
@@ -114,6 +127,8 @@ fi
 
 ssh_dropin=/etc/ssh/sshd_config.d/00-spaceguard-vps-port.conf
 ssh_state=$state/ssh-ports
+admin_state=$state/ssh-admin
+admin_dropin=/etc/ssh/sshd_config.d/00-spaceguard-vps-access.conf
 merge_reserved_ports() {
     awk -F, '{for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+(-[0-9]+)?$/ && !seen[$i]++) {
         printf "%s%s", sep, $i; sep=","
@@ -143,11 +158,89 @@ ssh_listening() {
     [[ -n "$sockets" ]]
 }
 
+ssh_auth_reload() {
+    if systemctl is-active --quiet ssh.service; then
+        systemctl reload ssh.service
+    else
+        systemctl is-active --quiet ssh.socket
+    fi
+}
+
+if [[ "$mode" == admin-add ]]; then
+    command -v visudo >/dev/null || die "сначала запустите packages"
+    [[ -f "$admin_key_file" && -r "$admin_key_file" ]] || die "файл публичного ключа недоступен"
+    mapfile -t supplied_keys < "$admin_key_file"
+    ((${#supplied_keys[@]} == 1)) &&
+        [[ "${supplied_keys[0]}" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:blank:]]+[A-Za-z0-9+/]+=*([[:blank:]].*)?$ ]] ||
+        die "нужна одна строка публичного ключа OpenSSH"
+    ssh-keygen -l -f "$admin_key_file" >/dev/null || die "публичный ключ не прошёл проверку"
+    [[ ! -e "$admin_state" ]] || die "администратор уже задан"
+    ! getent passwd "$admin_user" >/dev/null || die "учётная запись уже существует"
+    [[ ! -e "/etc/sudoers.d/spaceguard-vps-$admin_user" ]] || die "правило sudo уже существует"
+    local_rule=$(mktemp "$state/sudo.XXXXXXXX")
+    printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$admin_user" > "$local_rule"
+    visudo -cf "$local_rule" >/dev/null
+    useradd --create-home --user-group --shell /bin/bash "$admin_user"
+    home_dir=$(getent passwd "$admin_user" | cut -d: -f6)
+    [[ -n "$home_dir" && -d "$home_dir" ]] || die "не найден домашний каталог администратора"
+    install -d -m 700 -o "$admin_user" -g "$admin_user" "$home_dir/.ssh"
+    key_copy=$(mktemp "$state/key.XXXXXXXX")
+    printf '%s\n' "${supplied_keys[0]}" > "$key_copy"
+    install -m 600 -o "$admin_user" -g "$admin_user" -- "$key_copy" "$home_dir/.ssh/authorized_keys"
+    rm -f -- "$key_copy"
+    install -m 440 -- "$local_rule" "/etc/sudoers.d/spaceguard-vps-$admin_user"
+    rm -f -- "$local_rule"
+    printf '%s\n' "$admin_user" > "$admin_state"
+    printf 'Администратор %s создан. Подключитесь по SSH с его ключом и проверьте sudo -n true.\n' "$admin_user"
+    exit 0
+fi
+
+if [[ "$mode" == admin-lock || "$mode" == admin-unlock ]]; then
+    command -v sshd >/dev/null || die "требуется OpenSSH Server"
+    [[ -d /etc/ssh/sshd_config.d ]] || die "отсутствует каталог конфигурации OpenSSH"
+    sshd -t
+    if [[ "$mode" == admin-unlock ]]; then
+        [[ -f "$admin_dropin" ]] || die "ограничения этого модуля не установлены"
+        saved=$(mktemp "$state/ssh-access.XXXXXXXX")
+        mv -- "$admin_dropin" "$saved"
+        if ! sshd -t || ! ssh_auth_reload; then
+            mv -- "$saved" "$admin_dropin"
+            ssh_auth_reload || true
+            die "не удалось восстановить прежние настройки SSH"
+        fi
+        printf 'Ограничения модуля сняты. Копия: %s\n' "$saved"
+        exit 0
+    fi
+
+    ssh_local_port
+    [[ -r "$admin_state" ]] || die "сначала создайте администратора через admin-add"
+    admin_user=$(<"$admin_state")
+    [[ "${SUDO_USER:-}" == "$admin_user" ]] || die "войдите по SSH новым администратором и запустите команду через sudo"
+    [[ ! -e "$admin_dropin" ]] || die "ограничения уже установлены"
+    read -r _ _ local_ip _ <<< "$SSH_CONNECTION"
+    [[ "$local_ip" =~ ^[0-9A-Fa-f:.]+$ ]] || die "не удалось определить адрес SSH"
+    printf 'PubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n' > "$admin_dropin"
+    effective_admin=$(sshd -T -C "user=$admin_user,host=$admin_source,addr=$admin_source,laddr=$local_ip,lport=$current_port") || effective_admin=
+    effective_root=$(sshd -T -C "user=root,host=$admin_source,addr=$admin_source,laddr=$local_ip,lport=$current_port") || effective_root=
+    if ! sshd -t || ! grep -Fxq 'pubkeyauthentication yes' <<< "$effective_admin" ||
+       ! grep -Fxq 'passwordauthentication no' <<< "$effective_admin" ||
+       ! grep -Fxq 'kbdinteractiveauthentication no' <<< "$effective_admin" ||
+       ! grep -Eq '^authenticationmethods (any|publickey)$' <<< "$effective_admin" ||
+       ! grep -Fxq 'permitrootlogin no' <<< "$effective_root" ||
+       ! ssh_auth_reload; then
+        rm -f -- "$admin_dropin"
+        ssh_auth_reload || true
+        die "OpenSSH не применил ограничения, созданный файл удалён"
+    fi
+    printf 'Прямой вход root и SSH-аутентификация паролем отключены.\n'
+    exit 0
+fi
+
 if [[ "$mode" == packages ]]; then
     command -v apt-get >/dev/null || die "требуется Debian или Ubuntu"
     apt-get -o DPkg::Lock::Timeout=300 update
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y \
-        ufw fail2ban curl ca-certificates iproute2 procps
+        ufw fail2ban sudo curl ca-certificates iproute2 procps
     exit 0
 fi
 
@@ -303,7 +396,10 @@ rps_apply() {
     sysctl -qw "net.core.rps_sock_flow_entries=$rfs_global"
     for queue in "${rps_queues[@]}"; do
         printf '%s\n' "$rps_mask" > "$queue/rps_cpus"
-        printf '%s\n' "$rfs_queue" > "$queue/rps_flow_cnt"
+        existing=$(<"$queue/rps_flow_cnt")
+        if ((existing < rfs_queue)); then
+            printf '%s\n' "$rfs_queue" > "$queue/rps_flow_cnt"
+        fi
     done
 }
 
@@ -383,7 +479,32 @@ if [[ "$mode" == check ]]; then
     if ((EUID == 0)) && command -v sshd >/dev/null; then
         sshd -T | awk '$1 == "port" || $1 == "listenaddress"'
     fi
-    if ((EUID == 0)) && command -v ufw >/dev/null; then ufw status; fi
+    if ((EUID == 0)) && command -v ufw >/dev/null; then
+        ufw_report=$(LC_ALL=C ufw status verbose)
+        printf '%s\n' "$ufw_report"
+        if grep -Fxq 'Status: active' <<< "$ufw_report"; then
+            awk '
+                function includes_port(token, port, parts) {
+                    if (token ~ /^[0-9]+$/) return token + 0 == port
+                    if (token !~ /^[0-9]+:[0-9]+$/) return 0
+                    split(token, parts, ":")
+                    return parts[1] + 0 <= port && port <= parts[2] + 0
+                }
+                /^Default: allow \(incoming\)/ { print "WARN: UFW разрешает входящий трафик по умолчанию" }
+                /[[:space:]](ALLOW|LIMIT)( IN)?[[:space:]]+(Anywhere|0\.0\.0\.0\/0|::\/0)( \(v6\))?([[:space:]]|$)/ {
+                    if ($0 ~ / on tailscale0[[:space:]]/) next
+                    if ($1 == "Anywhere") {
+                        print "WARN: широкое входящее правило UFW: " $0
+                        next
+                    }
+                    if ($1 ~ /\/udp$/) next
+                    split($1, service, "/")
+                    if (includes_port(service[1], 9100) || includes_port(service[1], 62050) || includes_port(service[1], 62051))
+                        print "WARN: широкое правило для служебного порта: " $0
+                }
+            ' <<< "$ufw_report"
+        fi
+    fi
     if command -v systemctl >/dev/null; then
         printf 'Fail2ban: '
         systemctl is-active fail2ban || true
