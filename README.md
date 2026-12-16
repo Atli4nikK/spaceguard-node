@@ -9,7 +9,34 @@ bash spaceguard-vps.sh plan
 sudo bash spaceguard-vps.sh apply
 ```
 
-Базовый профиль включает `fq` и TCP BBR, повышает `net.core.netdev_max_backlog` до 16 384 при меньшем текущем значении и сохраняет настройки в `/etc/sysctl.d/90-spaceguard-vps.conf`. Скрипт проверяет CPU-флаги гостевой VM и сохраняет конфигурацию и действующие настройки перед применением. Установка VPN-ядра, панель, firewall, SSH и маршруты остаются за следующим шагом развёртывания.
+Базовый профиль включает `fq` и TCP BBR, повышает `net.core.netdev_max_backlog` до 16 384 при меньшем текущем значении и сохраняет настройки в `/etc/sysctl.d/90-spaceguard-vps.conf`. Скрипт проверяет CPU-флаги гостевой VM и сохраняет конфигурацию и действующие настройки перед применением. Установка VPN-ядра и подключение к панели идут следующим шагом. Состояние системы можно проверить командой `sudo bash spaceguard-vps.sh check`.
+
+### Пакеты, UFW и перенос SSH
+
+```bash
+sudo bash spaceguard-vps.sh packages
+sudo --preserve-env=SSH_CONNECTION bash spaceguard-vps.sh secure \
+  --ssh-port 2222 --allow 443/tcp --allow 443/udp --enable-ufw
+```
+
+Команда `packages` ставит UFW, Fail2ban и системные утилиты из APT. Для `secure` войдите по SSH и держите доступ к консоли провайдера. Укажите порты VPN явно. Скрипт сохраняет копию SSH и UFW, добавляет новый порт рядом со старым и ограничивает частоту новых SSH-подключений с адреса текущей сессии средствами UFW. Новый порт должен быть разрешён и во внешнем firewall провайдера.
+
+Откройте **новую SSH-сессию** на порту 2222. Если скрипт впервые включил UFW, подтвердите это в течение пяти минут. Без подтверждения systemd отключит UFW. После успешного входа завершите перенос:
+
+```bash
+sudo --preserve-env=SSH_CONNECTION bash spaceguard-vps.sh confirm-firewall
+sudo --preserve-env=SSH_CONNECTION bash spaceguard-vps.sh finish-ssh
+```
+
+Для уже активного UFW или запуска без `--enable-ufw` достаточно `finish-ssh`. Старый SSH-listener закроется. Существующие правила UFW сохраняются, включая правила для старого порта. При отдельной настройке `Port`, `ListenAddress` или `ssh.socket` скрипт проверит результат и вернёт прежний SSH-конфиг, если старый порт закрыть не удалось. На системе с `ssh.socket` требуется генератор OpenSSH, который читает порты из `sshd_config`. Команда `rollback` относится к настройкам ядра, а копии SSH и UFW сохраняются отдельно, по пути из отчёта `secure`.
+
+### Лимиты соединений
+
+```bash
+sudo bash spaceguard-vps.sh apply --limits --udp-buffers
+```
+
+Профиль `--limits` поднимает минимальные потолки `somaxconn` до 65 535, очередь TCP SYN до 8 192, системный лимит открытых файлов до 2 097 152, а при загруженном conntrack — лимит записей до 131 072. Большие действующие значения сохраняются. Это пределы ядра: прикладные лимиты сервиса, Docker и systemd задаются при установке VPN-ядра.
 
 ### Hysteria 2
 
