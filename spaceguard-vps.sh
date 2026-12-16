@@ -6,7 +6,6 @@ config=/etc/sysctl.d/90-spaceguard-vps.conf
 state=/var/backups/spaceguard-vps
 mode=${1:---help}
 if (($#)); then shift; fi
-udp=0
 limits=0
 interface=
 new_port=
@@ -21,7 +20,7 @@ monitor_port=9100
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
-spaceguard-vps.sh plan|apply [--udp-buffers] [--limits] [--rps INTERFACE]
+spaceguard-vps.sh plan|apply [--limits] [--rps INTERFACE]
 spaceguard-vps.sh rollback
 spaceguard-vps.sh packages
 spaceguard-vps.sh check
@@ -39,21 +38,20 @@ secure        Открыть новый SSH-порт рядом со стары�
 confirm-firewall  Подтвердить включение UFW из новой SSH-сессии.
 finish-ssh    Закрыть старый SSH-listener после входа на новый порт.
 --limits      Поднять лимиты очередей соединений и файловых дескрипторов ядра.
---udp-buffers Повысить потолки сокетных буферов до 8 МиБ, если сейчас они ниже.
---rps IFACE   Включить RPS до перезагрузки на одной RX-очереди указанного интерфейса.
+--rps IFACE   Выбрать интерфейс для RPS/RFS вместо интерфейса маршрута по умолчанию.
 EOF
 }
 
 case "$mode" in
     -h|--help) usage; exit 0 ;;
-    plan|apply|rollback|packages|check|secure|finish-ssh|confirm-firewall) ;;
+    plan|apply|rollback|packages|check|secure|finish-ssh|confirm-firewall|rps-boot) ;;
     *) die "ожидается plan, apply или rollback" ;;
 esac
 while (($#)); do
-    [[ "$mode" == plan || "$mode" == apply || "$mode" == secure ]] || die "$mode не принимает параметры"
+    [[ "$mode" == plan || "$mode" == apply || "$mode" == secure || "$mode" == rps-boot ]] || die "$mode не принимает параметры"
     case "$1" in
-        --udp-buffers) [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"; udp=1 ;;
-        --limits) [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"; limits=1 ;;
+        --udp-buffers) [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"; : ;;
+        --limits) [[ "$mode" == plan || "$mode" == apply ]] || die "параметр доступен в plan/apply"; limits=1 ;;
         --ssh-port)
             [[ "$mode" == secure && ${2:-} =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 <= 65535 )) ||
                 die "укажите номер нового SSH-порта"
@@ -74,7 +72,7 @@ while (($#)); do
             shift ;;
         --enable-ufw) [[ "$mode" == secure ]] || die "параметр доступен в secure"; enable_ufw=1 ;;
         --rps)
-            [[ "$mode" != secure ]] || die "параметр доступен в plan/apply"
+            [[ "$mode" != secure ]] || die "параметр недоступен в secure"
             [[ ${2:-} =~ ^[[:alnum:]_][[:alnum:]_.-]{0,14}$ ]] || die "укажите сетевой интерфейс"
             interface=$2
             shift ;;
@@ -239,6 +237,72 @@ if [[ "$mode" == secure || "$mode" == finish-ssh ]]; then
     exit 0
 fi
 
+rps_unit=spaceguard-vps-rps.service
+rps_unit_path=/etc/systemd/system/$rps_unit
+rps_runner=/usr/local/libexec/spaceguard-vps
+
+rps_plan() {
+    local cpu_list first last cpu word=0 count=0 range piece
+    local -a ranges words=()
+    rps_queues=()
+    if [[ -z "$interface" ]]; then
+        interface=$(ip -o route show default | awk '{for (i=1; i<NF; i++) if ($i=="dev") {print $(i+1); exit}}')
+    fi
+    if [[ -z "$interface" ]]; then
+        printf 'RPS/RFS: интерфейс маршрута по умолчанию пока отсутствует.\n'
+        return
+    fi
+    shopt -s nullglob
+    local -a queues=(/sys/class/net/"$interface"/queues/rx-*)
+    cpu_list=$(</sys/devices/system/cpu/online)
+    IFS=, read -ra ranges <<< "$cpu_list"
+    for range in "${ranges[@]}"; do
+        first=${range%-*}
+        last=${range##*-}
+        for ((cpu=first; cpu<=last; cpu++)); do
+            word=$((cpu / 32))
+            words[word]=$((${words[word]:-0} | 1 << (cpu % 32)))
+            count=$((count + 1))
+        done
+    done
+    if ((count < 2 || ${#queues[@]} == 0 || ${#queues[@]} >= count)) ||
+       [[ ! -r /proc/sys/net/core/rps_sock_flow_entries ||
+          ! -r "${queues[0]}/rps_flow_cnt" || ! -r "${queues[0]}/rps_cpus" ]]; then
+        printf 'RPS/RFS: %s пропущен (онлайн-CPU: %s, RX-очередей: %s).\n' "$interface" "$count" "${#queues[@]}"
+        return
+    fi
+    rps_queues=("${queues[@]}")
+    printf -v rps_mask '%x' "${words[word]}"
+    while ((word > 0)); do
+        word=$((word - 1))
+        printf -v piece '%08x' "${words[word]:-0}"
+        rps_mask+=,$piece
+    done
+    rfs_global=$(</proc/sys/net/core/rps_sock_flow_entries)
+    ((rfs_global >= 32768)) || rfs_global=32768
+    rfs_queue=$((32768 / ${#rps_queues[@]}))
+    printf 'RPS/RFS: %s, маска %s, RFS %s на очередь.\n' "$interface" "$rps_mask" "$rfs_queue"
+}
+
+rps_apply() {
+    local queue existing
+    ((${#rps_queues[@]})) || return 0
+    sysctl -qw "net.core.rps_sock_flow_entries=$rfs_global"
+    for queue in "${rps_queues[@]}"; do
+        printf '%s\n' "$rps_mask" > "$queue/rps_cpus"
+        existing=$(<"$queue/rps_flow_cnt")
+        if ((existing < rfs_queue)); then
+            printf '%s\n' "$rfs_queue" > "$queue/rps_flow_cnt"
+        fi
+    done
+}
+
+if [[ "$mode" == rps-boot ]]; then
+    rps_plan
+    rps_apply
+    exit 0
+fi
+
 restore() {
     local dir=$1 key value failed=0
     if [[ -f "$dir/config" ]]; then
@@ -249,13 +313,26 @@ restore() {
     while IFS=$'\t' read -r key value; do
         sysctl -qw "$key=$value" || failed=1
     done < "$dir/sysctl"
-    if [[ -f "$dir/rps" && $(cat /proc/sys/kernel/random/boot_id) == "$(cat "$dir/boot")" ]]; then
-        IFS=$'\t' read -r key value < "$dir/rps"
-        if [[ $(cat "${key%/queues/*}/ifindex" 2>/dev/null) == "$(cat "$dir/ifindex")" ]]; then
-            printf '%s\n' "$value" > "$key" || failed=1
-        else
-            printf 'Интерфейс RPS изменился, маска пропущена.\n' >&2
-        fi
+    if [[ -f "$dir/rps-service" ]]; then
+        systemctl disable "$rps_unit" >/dev/null 2>&1 || true
+        for key in unit runner; do
+            if [[ "$key" == unit ]]; then value=$rps_unit_path; else value=$rps_runner; fi
+            if [[ -f "$dir/$key" ]]; then
+                cp -p -- "$dir/$key" "$value" || failed=1
+            else
+                rm -f -- "$value" || failed=1
+            fi
+        done
+        systemctl daemon-reload || failed=1
+        if [[ -f "$dir/rps-enabled" ]]; then systemctl enable "$rps_unit" || failed=1; fi
+    fi
+    if [[ -f "$dir/rps-queues" && $(cat /proc/sys/kernel/random/boot_id) == "$(cat "$dir/boot")" ]]; then
+        while IFS=$'\t' read -r key value; do
+            if [[ $(cat "${key%/queues/*}/ifindex" 2>/dev/null) == "$(cat "$dir/ifindex")" ]]; then
+                printf '%s\n' "$value" > "$key" || failed=1
+            fi
+        done < "$dir/rps-queues"
+        sysctl -qw "net.core.rps_sock_flow_entries=$(cat "$dir/rfs-global")" || failed=1
     fi
     return "$failed"
 }
@@ -293,8 +370,9 @@ if [[ "$mode" == check ]]; then
     exit 0
 fi
 
-keys=(net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.netdev_max_backlog)
-values=(fq bbr 16384)
+keys=(net.core.default_qdisc net.ipv4.tcp_congestion_control net.core.netdev_max_backlog
+      net.core.rmem_max net.core.wmem_max)
+values=(fq bbr 16384 16777216 16777216)
 if ((limits)); then
     keys+=(net.core.somaxconn net.ipv4.tcp_max_syn_backlog fs.file-max)
     values+=(65535 8192 2097152)
@@ -302,10 +380,6 @@ if ((limits)); then
         keys+=(net.netfilter.nf_conntrack_max)
         values+=(131072)
     fi
-fi
-if ((udp)); then
-    keys+=(net.core.rmem_max net.core.wmem_max)
-    values+=(8388608 8388608)
 fi
 
 old=()
@@ -317,36 +391,8 @@ for i in "${!keys[@]}"; do
     printf '%s: %s -> %s\n' "${keys[i]}" "${old[i]}" "${values[i]}"
 done
 
-rps_path=
-if [[ -n "$interface" ]]; then
-    shopt -s nullglob
-    queues=(/sys/class/net/"$interface"/queues/rx-*)
-    ((${#queues[@]} == 1)) || die "RPS доступен только при одной RX-очереди"
-    rps_path=${queues[0]}/rps_cpus
-    [[ -r "$rps_path" ]] || die "ядро не предоставляет RPS"
-    rps_old=$(<"$rps_path")
-    cpu_list=$(</sys/devices/system/cpu/online)
-    IFS=, read -ra ranges <<< "$cpu_list"
-    words=()
-    count=0
-    for range in "${ranges[@]}"; do
-        first=${range%-*}
-        last=${range##*-}
-        for ((cpu=first; cpu<=last; cpu++)); do
-            word=$((cpu / 32))
-            words[word]=$((${words[word]:-0} | 1 << (cpu % 32)))
-            count=$((count + 1))
-        done
-    done
-    ((count > 1)) || die "RPS требует больше одного онлайн-CPU"
-    printf -v mask '%x' "${words[word]}"
-    while ((word > 0)); do
-        word=$((word - 1))
-        printf -v piece '%08x' "${words[word]:-0}"
-        mask+=,$piece
-    done
-    printf 'RPS %s: %s -> %s (до перезагрузки)\n' "$interface" "$rps_old" "$mask"
-fi
+rps_override=$interface
+rps_plan
 
 [[ "$mode" == apply ]] || exit 0
 
@@ -360,11 +406,34 @@ backup=$(mktemp -d "$state/run.XXXXXXXX")
 for i in "${!keys[@]}"; do
     printf '%s\t%s\n' "${keys[i]}" "${old[i]}"
 done > "$backup/sysctl"
-if [[ -n "$rps_path" ]]; then
+command -v systemctl >/dev/null || die "для запуска RPS/RFS при загрузке нужен systemd"
+: > "$backup/rps-service"
+if [[ -f "$rps_unit_path" ]]; then cp -p -- "$rps_unit_path" "$backup/unit"; fi
+if [[ -f "$rps_runner" ]]; then cp -p -- "$rps_runner" "$backup/runner"; fi
+if systemctl is-enabled --quiet "$rps_unit"; then : > "$backup/rps-enabled"; fi
+if ((${#rps_queues[@]})); then
     cat /proc/sys/kernel/random/boot_id > "$backup/boot"
     cat "/sys/class/net/$interface/ifindex" > "$backup/ifindex"
-    printf '%s\t%s\n' "$rps_path" "$rps_old" > "$backup/rps"
+    cat /proc/sys/net/core/rps_sock_flow_entries > "$backup/rfs-global"
+    for queue in "${rps_queues[@]}"; do
+        for setting in rps_cpus rps_flow_cnt; do
+            printf '%s\t%s\n' "$queue/$setting" "$(<"$queue/$setting")"
+        done
+    done > "$backup/rps-queues"
 fi
+cat > "$backup/new-unit" <<EOF
+[Unit]
+Description=SpaceGuard VPS receive packet and flow steering
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$rps_runner rps-boot${rps_override:+ --rps $rps_override}
+
+[Install]
+WantedBy=multi-user.target
+EOF
 
 temp=$(mktemp "${config}.XXXXXXXX")
 abort_apply() {
@@ -389,22 +458,36 @@ fi
 for i in "${!keys[@]}"; do
     printf '%s = %s\n' "${keys[i]}" "${values[i]}"
 done >> "$temp"
-sysctl -q -p "$temp"
-if [[ -n "$rps_path" ]]; then
-    printf '%s\n' "$mask" > "$rps_path"
+unchanged=1
+if ! cmp -s -- "$temp" "$config" ||
+   ! cmp -s -- "$backup/new-unit" "$rps_unit_path" ||
+   ! cmp -s -- "$0" "$rps_runner" ||
+   [[ ! -f "$backup/rps-enabled" ]]; then
+    unchanged=0
 fi
-if [[ -f "$config" ]] && cmp -s -- "$temp" "$config" && [[ -z "$rps_path" || "$rps_old" == "$(<"$rps_path")" ]]; then
-    unchanged=1
-    for i in "${!keys[@]}"; do
-        if [[ ${old[i]} != "${values[i]}" ]]; then unchanged=0; fi
-    done
-    if ((unchanged)); then
-        trap - EXIT INT TERM
-        rm -f -- "$temp"
-        printf 'Настройки уже применены.\n'
-        exit 0
-    fi
+for i in "${!keys[@]}"; do
+    if [[ ${old[i]} != "${values[i]}" ]]; then unchanged=0; fi
+    sysctl -qw "${keys[i]}=${values[i]}"
+done
+rps_apply
+if [[ -f "$backup/rps-queues" ]]; then
+    while IFS=$'\t' read -r key value; do
+        if [[ $(<"$key") != "$value" ]]; then unchanged=0; fi
+    done < "$backup/rps-queues"
+    if [[ $(</proc/sys/net/core/rps_sock_flow_entries) != "$(cat "$backup/rfs-global")" ]]; then unchanged=0; fi
 fi
+if ((unchanged)); then
+    trap - EXIT INT TERM
+    rm -f -- "$temp"
+    printf 'Настройки уже применены.\n'
+    exit 0
+fi
+if ! cmp -s -- "$0" "$rps_runner"; then
+    install -D -m 755 -- "$0" "$rps_runner"
+fi
+install -m 644 -- "$backup/new-unit" "$rps_unit_path"
+systemctl daemon-reload
+systemctl enable "$rps_unit"
 chmod 644 "$temp"
 mv -f -- "$temp" "$config"
 ln -s -- "$backup" "$backup/latest"
